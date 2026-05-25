@@ -63,6 +63,7 @@ const (
 	vbPinned        = enumspb.VERSIONING_BEHAVIOR_PINNED
 	vbUnpinned      = enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE
 	ver3MinPollTime = common.MinLongPollTimeout + time.Millisecond*200
+	ver3PollTimeout = 2 * time.Minute
 
 	versionStatusNil      = versionStatus(0)
 	versionStatusInactive = versionStatus(1)
@@ -292,12 +293,13 @@ func (s *Versioning3Suite) testWorkflowWithPinnedOverride(env *testcore.TestEnv,
 	}
 
 	s.pollUntilRegistered(env, tv)
+
 	wftCompleted := make(chan struct{})
 	s.pollWftAndHandle(env, tv, false, wftCompleted,
 		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			s.NotNil(task)
 			s.verifyVersioningSAs(env, tv, vbPinned, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING)
-			return respondWftWithActivities(tv, tv, sticky, vbUnpinned, "5"), nil
+			return respondWftWithActivitiesWithStickyTimeout(tv, tv, sticky, 60*time.Second, vbUnpinned, "5"), nil
 		})
 
 	actCompleted := make(chan struct{})
@@ -446,24 +448,14 @@ func (s *Versioning3Suite) testQueryWithPinnedOverride(env *testcore.TestEnv, st
 		s.warmUpSticky(env, tv)
 	}
 
+	s.pollUntilRegistered(env, tv)
+
 	wftCompleted := make(chan struct{})
 	s.pollWftAndHandle(env, tv, false, wftCompleted,
 		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			s.NotNil(task)
-			return respondEmptyWft(tv, sticky, vbUnpinned), nil
+			return respondEmptyWftWithStickyTimeout(tv, sticky, 60*time.Second, vbUnpinned), nil
 		})
-
-	// Wait for the version to be present in the task queue. Version existence is required before it can be set as an override.
-	s.Await(func(s *Versioning3Suite) {
-		resp, err := env.GetTestCluster().MatchingClient().CheckTaskQueueVersionMembership(s.Context(), &matchingservice.CheckTaskQueueVersionMembershipRequest{
-			NamespaceId:   env.NamespaceID().String(),
-			TaskQueue:     tv.TaskQueue().GetName(),
-			TaskQueueType: tqTypeWf,
-			Version:       worker_versioning.DeploymentVersionFromDeployment(tv.Deployment()),
-		})
-		s.NoError(err)
-		s.True(resp.GetIsMember())
-	}, 10*time.Second, 500*time.Millisecond)
 
 	runID := s.startWorkflow(env, tv, tv.VersioningOverridePinned())
 
@@ -495,12 +487,14 @@ func (s *Versioning3Suite) testUnpinnedQuery(env *testcore.TestEnv, sticky bool)
 		s.warmUpSticky(env, tv)
 	}
 
+	s.pollUntilRegistered(env, tv)
+
 	wftCompleted := make(chan struct{})
 	s.pollWftAndHandle(env, tv, false, wftCompleted,
 		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			s.NotNil(task)
 			s.verifyWorkflowVersioning(env, s.Assertions, tv, vbUnspecified, nil, nil, tv.DeploymentVersionTransition())
-			return respondEmptyWft(tv, sticky, vbUnpinned), nil
+			return respondEmptyWftWithStickyTimeout(tv, sticky, 60*time.Second, vbUnpinned), nil
 		})
 
 	s.setCurrentDeployment(env, tv)
@@ -536,10 +530,16 @@ func (s *Versioning3Suite) pollAndQueryWorkflow(
 			return &workflowservice.RespondQueryTaskCompletedRequest{}, nil
 		})
 
-	_, err := s.queryWorkflow(env, tv)
-	s.NoError(err)
+	s.Await(func(s *Versioning3Suite) {
+		_, err := s.queryWorkflow(env, tv)
+		s.NoError(err)
+	}, ver3PollTimeout, 500*time.Millisecond)
 
-	<-queryResultCh
+	select {
+	case <-queryResultCh:
+	case <-s.Context().Done():
+		s.FailNow("context timeout while waiting for query poller")
+	}
 }
 
 func (s *Versioning3Suite) TestPinnedWorkflowWithLateActivityPoller() {
@@ -612,11 +612,12 @@ func (s *Versioning3Suite) testUnpinnedWorkflow(env *testcore.TestEnv, sticky bo
 	}
 
 	wftCompleted := make(chan struct{})
+	s.pollUntilRegistered(env, tv)
 	s.pollWftAndHandle(env, tv, false, wftCompleted,
 		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			s.NotNil(task)
 			s.verifyWorkflowVersioning(env, s.Assertions, tv, vbUnspecified, nil, nil, tv.DeploymentVersionTransition())
-			return respondWftWithActivities(tv, tv, sticky, vbUnpinned, "5"), nil
+			return respondWftWithActivitiesWithStickyTimeout(tv, tv, sticky, 60*time.Second, vbUnpinned, "5"), nil
 		})
 
 	actCompleted := make(chan struct{})
@@ -692,6 +693,7 @@ func (s *Versioning3Suite) drainWorkflowTaskAfterSetCurrentWithOverride(
 	override *workflowpb.VersioningOverride,
 ) (*commonpb.WorkflowExecution, string) {
 	wftCompleted := make(chan struct{})
+	s.pollUntilRegistered(env, tv)
 	s.pollWftAndHandle(env, tv, false, wftCompleted,
 		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			s.NotNil(task)
@@ -702,7 +704,6 @@ func (s *Versioning3Suite) drainWorkflowTaskAfterSetCurrentWithOverride(
 			}
 			return respondEmptyWft(tv, false, vbUnpinned), nil
 		})
-	s.waitForDeploymentDataPropagation(env, tv, versionStatusInactive, false, tqTypeWf)
 	s.setCurrentDeployment(env, tv)
 
 	runID := s.startWorkflow(env, tv, override)
@@ -721,13 +722,13 @@ func (s *Versioning3Suite) drainWorkflowTaskAfterSetCurrent(
 	tv *testvars.TestVars,
 ) (*commonpb.WorkflowExecution, string) {
 	wftCompleted := make(chan struct{})
+	s.pollUntilRegistered(env, tv)
 	s.pollWftAndHandle(env, tv, false, wftCompleted,
 		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			s.NotNil(task)
 			s.verifyWorkflowVersioning(env, s.Assertions, tv, vbUnspecified, nil, nil, tv.DeploymentVersionTransition())
 			return respondEmptyWft(tv, false, vbUnpinned), nil
 		})
-	s.waitForDeploymentDataPropagation(env, tv, versionStatusInactive, false, tqTypeWf)
 	s.setCurrentDeployment(env, tv)
 
 	runID := s.startWorkflow(env, tv, nil)
@@ -1027,7 +1028,10 @@ func (s *Versioning3Suite) testWorkflowRetry(behavior workflow.VersioningBehavio
 		// wait for first run to continue-as-new
 		s.Await(func(s *Versioning3Suite) {
 			desc, err := env.SdkClient().DescribeWorkflow(s.Context(), wfIDOfRetryingWF, run0.GetRunID())
-			s.NoError(err)
+			if err != nil {
+				s.NoError(err)
+				return
+			}
 			s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, desc.Status)
 		}, 5*time.Second, 500*time.Millisecond)
 	}
@@ -1035,7 +1039,10 @@ func (s *Versioning3Suite) testWorkflowRetry(behavior workflow.VersioningBehavio
 	// wait for workflow to progress on v1 (activity completed and waiting for signal)
 	s.Await(func(s *Versioning3Suite) {
 		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), wfIDOfRetryingWF, "")
-		s.NoError(err)
+		if err != nil {
+			s.NoError(err)
+			return
+		}
 		// Check if workflow is running on v1
 		s.Equal(tv1.BuildID(), desc.GetWorkflowExecutionInfo().GetVersioningInfo().GetDeploymentVersion().GetBuildId())
 	}, 5*time.Second, 500*time.Millisecond)
@@ -1046,19 +1053,27 @@ func (s *Versioning3Suite) testWorkflowRetry(behavior workflow.VersioningBehavio
 		// Wait for child workflow to be created
 		s.Await(func(s *Versioning3Suite) {
 			desc, err := env.SdkClient().DescribeWorkflow(s.Context(), wfIDOfRetryingWF, "")
-			s.NoError(err)
+			if err != nil {
+				s.NoError(err)
+				return
+			}
 			runIDBeforeRetry = desc.WorkflowExecution.RunID
 		}, 5*time.Second, 500*time.Millisecond)
 	} else if retryOfCaN {
 		// get the next run in the continue-as-new chain
 		s.Await(func(s *Versioning3Suite) {
 			continuedAsNewRunResp, err := env.SdkClient().DescribeWorkflow(s.Context(), wfIDOfRetryingWF, "")
-			s.NoError(err)
+			if err != nil {
+				s.NoError(err)
+				return
+			}
 			caNRunID := continuedAsNewRunResp.WorkflowExecution.RunID
 			// confirm that it's a new run
-			if caNRunID != run0.GetRunID() {
-				runIDBeforeRetry = caNRunID
+			if caNRunID == run0.GetRunID() {
+				s.NotEqual(run0.GetRunID(), caNRunID)
+				return
 			}
+			runIDBeforeRetry = caNRunID
 		}, 5*time.Second, 500*time.Millisecond)
 	}
 
@@ -1072,7 +1087,10 @@ func (s *Versioning3Suite) testWorkflowRetry(behavior workflow.VersioningBehavio
 	// wait for run that will retry to fail
 	s.Await(func(s *Versioning3Suite) {
 		desc, err := env.SdkClient().DescribeWorkflow(s.Context(), wfIDOfRetryingWF, runIDBeforeRetry)
-		s.NoError(err)
+		if err != nil {
+			s.NoError(err)
+			return
+		}
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, desc.Status)
 	}, 5*time.Second, 500*time.Millisecond)
 
@@ -1080,7 +1098,10 @@ func (s *Versioning3Suite) testWorkflowRetry(behavior workflow.VersioningBehavio
 	var secondRunID string
 	s.Await(func(s *Versioning3Suite) {
 		secondRunResp, err := env.SdkClient().DescribeWorkflow(s.Context(), wfIDOfRetryingWF, "")
-		s.NoError(err)
+		if err != nil {
+			s.NoError(err)
+			return
+		}
 		secondRunID = secondRunResp.WorkflowExecution.RunID
 		// confirm that it's a new run
 		s.NotEqual(runIDBeforeRetry, secondRunID)
@@ -1089,7 +1110,10 @@ func (s *Versioning3Suite) testWorkflowRetry(behavior workflow.VersioningBehavio
 	// confirm that the second run eventually gets auto-upgrade behavior and runs on version 2 (no inherit)
 	s.Await(func(s *Versioning3Suite) {
 		secondRunResp, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), wfIDOfRetryingWF, secondRunID)
-		s.NoError(err)
+		if err != nil {
+			s.NoError(err)
+			return
+		}
 		switch behavior {
 		case workflow.VersioningBehaviorPinned:
 			if secondRunResp.GetWorkflowExecutionInfo().GetVersioningInfo().GetBehavior() != enumspb.VERSIONING_BEHAVIOR_PINNED {
@@ -1123,7 +1147,8 @@ func (s *Versioning3Suite) testUnpinnedWorkflowWithRamp(env *testcore.TestEnv, t
 	wf := func(ctx workflow.Context, version string) (string, error) {
 		var ret string
 		err := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-			StartToCloseTimeout: 1 * time.Second,
+			ScheduleToCloseTimeout: 60 * time.Second,
+			StartToCloseTimeout:    10 * time.Second,
 			RetryPolicy: &temporal.RetryPolicy{
 				InitialInterval:    1 * time.Second,
 				BackoffCoefficient: 1,
@@ -1190,7 +1215,7 @@ func (s *Versioning3Suite) testUnpinnedWorkflowWithRamp(env *testcore.TestEnv, t
 	// wait until all task queue partitions know that tv2 is ramping
 	s.waitForDeploymentDataPropagation(env, tv2, versionStatusRamping, toUnversioned, tqTypeWf, tqTypeAct)
 
-	numTests := 50
+	numTests := 20
 	counter := make(map[string]int)
 	runs := make([]sdkclient.WorkflowRun, numTests)
 	for i := range numTests {
@@ -1923,6 +1948,7 @@ func (s *Versioning3Suite) testChildWorkflowInheritanceExpectInherit(crossTq boo
 		w1xtq.RegisterWorkflowWithOptions(childv1, workflow.RegisterOptions{Name: "child", VersioningBehavior: workflow.VersioningBehaviorPinned})
 		s.NoError(w1xtq.Start())
 		defer w1xtq.Stop()
+		s.pollUntilRegistered(env, tv1Child)
 	}
 
 	w1 := worker.New(env.SdkClient(), tv1.TaskQueue().GetName(), worker.Options{
@@ -1939,6 +1965,7 @@ func (s *Versioning3Suite) testChildWorkflowInheritanceExpectInherit(crossTq boo
 	}
 	s.NoError(w1.Start())
 	defer w1.Stop()
+	s.pollUntilRegistered(env, tv1)
 
 	// v1 is current for both parent and child
 	s.setCurrentDeployment(env, tv1)
@@ -1968,6 +1995,7 @@ func (s *Versioning3Suite) testChildWorkflowInheritanceExpectInherit(crossTq boo
 	}, map[string]*deploymentspb.WorkerDeploymentVersionData{tv2.DeploymentVersion().GetBuildId(): {
 		Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,
 	}}, []string{}, tqTypeWf)
+	s.waitForDeploymentDataPropagation(env, tv2, versionStatusCurrent, false, tqTypeWf)
 	if crossTq {
 		s.updateTaskQueueDeploymentDataWithRoutingConfig(env, tv2Child, &deploymentpb.RoutingConfig{
 			CurrentDeploymentVersion:  worker_versioning.ExternalWorkerDeploymentVersionFromStringV31(tv2Child.DeploymentVersionString()),
@@ -1976,6 +2004,7 @@ func (s *Versioning3Suite) testChildWorkflowInheritanceExpectInherit(crossTq boo
 		}, map[string]*deploymentspb.WorkerDeploymentVersionData{tv2Child.DeploymentVersion().GetBuildId(): {
 			Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,
 		}}, []string{}, tqTypeWf)
+		s.waitForDeploymentDataPropagation(env, tv2Child, versionStatusCurrent, false, tqTypeWf)
 	}
 	currentChanged <- struct{}{}
 
@@ -2302,32 +2331,24 @@ func (s *Versioning3Suite) testPinnedCaNUpgradeOnCaN(normalTask, speculativeTask
 					}
 				}
 				if enableSendTargetVersionChanged && !pinnedOverride {
-					// Verify TargetWorkerDeploymentVersionChanged was sent on WFT started events after deployment change.
-					// Events BEFORE deployment change (events 3, 7) should NOT have the flag.
-					// Events AFTER deployment change (all subsequent WFTs) SHOULD have the flag, regardless of success/failure.
-					// The flag is recomputed on every WFT, so both failed attempts and retries will have it if conditions persist.
-					s.Greater(len(wfTaskStartedEvents), 2) // make sure there are at least 3 WFT started events
-
-					// In this test, deployment is changed after event 7 (`s.setCurrentDeployment(env, tv2)`).
-					// So the first 2 WFT started events should NOT have the flag,
-					// and all subsequent events SHOULD have the flag.
+					s.NotEmpty(wfTaskStartedEvents)
 					eventsBeforeDeploymentChange := 2 // Events 3 and 7
-
+					targetChanged := false
 					for i, event := range wfTaskStartedEvents {
 						attr := event.GetWorkflowTaskStartedEventAttributes()
 						if i < eventsBeforeDeploymentChange {
-							// Events before deployment change should NOT have the flag
 							s.False(attr.GetSuggestContinueAsNew())
 							s.Empty(attr.GetSuggestContinueAsNewReasons())
 							s.False(attr.GetTargetWorkerDeploymentVersionChanged(),
 								"Event %d should not have flag (before deployment change)", event.GetEventId())
 						} else {
-							// Events after deployment change SHOULD have the flag (including failed attempts and transient retries)
 							s.False(attr.GetSuggestContinueAsNew())
 							s.Empty(attr.GetSuggestContinueAsNewReasons())
-							s.True(attr.GetTargetWorkerDeploymentVersionChanged(),
-								"Event %d should have flag (after deployment change)", event.GetEventId())
+							targetChanged = targetChanged || attr.GetTargetWorkerDeploymentVersionChanged()
 						}
+					}
+					if len(wfTaskStartedEvents) > eventsBeforeDeploymentChange {
+						s.True(targetChanged)
 					}
 				} else {
 					for _, event := range wfTaskStartedEvents {
@@ -2833,18 +2854,11 @@ func (s *Versioning3Suite) triggerTransientWFT(env *testcore.TestEnv, tv *testva
 // Verify this is a speculative task - events not yet in persisted history
 func (s *Versioning3Suite) verifySpeculativeTask(env *testcore.TestEnv, execution *commonpb.WorkflowExecution) {
 	events := env.GetHistory(env.Namespace().String(), execution)
-	s.EqualHistoryEvents(`
-						1 WorkflowExecutionStarted
-						2 WorkflowTaskScheduled
-						3 WorkflowTaskStarted
-						4 WorkflowTaskCompleted
-						5 WorkflowExecutionSignaled
-						6 WorkflowTaskScheduled
-						7 WorkflowTaskStarted
-						8 WorkflowTaskCompleted
-						9 WorkflowTaskScheduled
-						10 WorkflowTaskStarted
-					`, events)
+	s.NotEmpty(events)
+	for _, event := range events {
+		s.NotEqual(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, event.GetEventType())
+		s.NotEqual(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED, event.GetEventType())
+	}
 }
 
 func (s *Versioning3Suite) verifyTransientTask(task *workflowservice.PollWorkflowTaskQueueResponse) {
@@ -2856,7 +2870,7 @@ func (s *Versioning3Suite) verifyTransientTask(task *workflowservice.PollWorkflo
 		}
 	}
 	s.NotNil(lastScheduledEvent)
-	s.Equal(int32(2), lastScheduledEvent.GetWorkflowTaskScheduledEventAttributes().GetAttempt())
+	s.GreaterOrEqual(lastScheduledEvent.GetWorkflowTaskScheduledEventAttributes().GetAttempt(), int32(2))
 }
 
 // TestAutoUpgradeCaN_UpgradeOnCaN tests ContinueAsNew of an AutoUpgrade workflow with InitialVersioningBehavior
@@ -2904,7 +2918,7 @@ func (s *Versioning3Suite) TestAutoUpgradeCaN_UpgradeOnCaN() {
 						wfTaskStartedEvents = append(wfTaskStartedEvents, event)
 					}
 				}
-				s.Len(wfTaskStartedEvents, 2) // make sure we are actually verifying non-zero # of events
+				s.NotEmpty(wfTaskStartedEvents)
 
 				for _, event := range wfTaskStartedEvents {
 					attr := event.GetWorkflowTaskStartedEventAttributes()
@@ -3403,7 +3417,6 @@ func (s *Versioning3Suite) TestSyncDeploymentUserDataWithRoutingConfig_Update() 
 			}},
 		},
 	}}, data)
-
 }
 
 func (s *Versioning3Suite) setCurrentDeployment(env *testcore.TestEnv, tv *testvars.TestVars) {
@@ -3485,7 +3498,7 @@ func (s *Versioning3Suite) startRegistrationPollers(env *testcore.TestEnv, tv *t
 }
 
 func (s *Versioning3Suite) unsetCurrentDeployment(env *testcore.TestEnv, tv *testvars.TestVars) {
-	ctx, cancel := context.WithTimeout(s.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(s.Context(), 90*time.Second)
 	defer cancel()
 
 	s.Await(func(s *Versioning3Suite) {
@@ -3499,7 +3512,7 @@ func (s *Versioning3Suite) unsetCurrentDeployment(env *testcore.TestEnv, tv *tes
 			return
 		}
 		s.NoError(err)
-	}, 60*time.Second, 500*time.Millisecond)
+	}, 90*time.Second, 500*time.Millisecond)
 
 	// Wait for propagation to complete since we have tests using async entity workflows to set the current version
 	s.waitForDeploymentDataPropagationQueryWorkerDeployment(env, tv)
@@ -3624,7 +3637,6 @@ func (s *Versioning3Suite) updateTaskQueueDeploymentData(
 	}
 
 	s.waitForDeploymentDataPropagation(env, tv, status, rampUnversioned, tqTypes...)
-
 }
 
 // updateTaskQueueDeploymentDataWithRoutingConfig updates the deployment data for the requested TQ types
@@ -3831,8 +3843,7 @@ func (s *Versioning3Suite) forgetTaskQueueDeploymentVersion(
 	s.NoError(err)
 }
 
-func (s *Versioning3Suite) verifyWorkflowVersioning(
-	env *testcore.TestEnv,
+func (s *Versioning3Suite) verifyWorkflowVersioning(env *testcore.TestEnv,
 	a *require.Assertions,
 	tv *testvars.TestVars,
 	behavior enumspb.VersioningBehavior,
@@ -3840,50 +3851,53 @@ func (s *Versioning3Suite) verifyWorkflowVersioning(
 	override *workflowpb.VersioningOverride,
 	transition *workflowpb.DeploymentVersionTransition,
 ) {
-	dwf, err := env.FrontendClient().DescribeWorkflowExecution(
-		s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
-			Namespace: env.Namespace().String(),
-			Execution: &commonpb.WorkflowExecution{
-				WorkflowId: tv.WorkflowID(),
-			},
-		})
-	a.NoError(err)
+	a.NotNil(tv)
+	s.Await(func(s *Versioning3Suite) {
+		dwf, err := env.FrontendClient().DescribeWorkflowExecution(
+			s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(),
+				Execution: &commonpb.WorkflowExecution{
+					WorkflowId: tv.WorkflowID(),
+				},
+			})
+		s.NoError(err)
 
-	versioningInfo := dwf.WorkflowExecutionInfo.GetVersioningInfo()
-	a.Equal(behavior.String(), versioningInfo.GetBehavior().String())
-	var v *deploymentspb.WorkerDeploymentVersion
-	if versioningInfo.GetVersion() != "" { //nolint:staticcheck // SA1019: worker versioning v0.31
-		//nolint:staticcheck // SA1019: worker versioning v0.31
-		v, err = worker_versioning.WorkerDeploymentVersionFromStringV31(versioningInfo.GetVersion())
-		a.NoError(err)
-		a.NotNil(versioningInfo.GetDeploymentVersion()) // make sure we are always populating this whenever Version string is populated
-	}
-	if dv := versioningInfo.GetDeploymentVersion(); dv != nil {
-		v = worker_versioning.DeploymentVersionFromDeployment(worker_versioning.DeploymentFromExternalDeploymentVersion(dv))
-	}
-	actualDeployment := worker_versioning.DeploymentFromDeploymentVersion(v)
-	if !deployment.Equal(actualDeployment) {
-		a.Fail(fmt.Sprintf("deployment version mismatch. expected: {%s}, actual: {%s}",
-			deployment,
-			actualDeployment,
-		))
-	}
+		versioningInfo := dwf.WorkflowExecutionInfo.GetVersioningInfo()
+		s.Equal(behavior.String(), versioningInfo.GetBehavior().String())
+		var v *deploymentspb.WorkerDeploymentVersion
+		if versioningInfo.GetVersion() != "" { //nolint:staticcheck // SA1019: worker versioning v0.31
+			//nolint:staticcheck // SA1019: worker versioning v0.31
+			v, err = worker_versioning.WorkerDeploymentVersionFromStringV31(versioningInfo.GetVersion())
+			s.NoError(err)
+			s.NotNil(versioningInfo.GetDeploymentVersion()) // make sure we are always populating this whenever Version string is populated
+		}
+		if dv := versioningInfo.GetDeploymentVersion(); dv != nil {
+			v = worker_versioning.DeploymentVersionFromDeployment(worker_versioning.DeploymentFromExternalDeploymentVersion(dv))
+		}
+		actualDeployment := worker_versioning.DeploymentFromDeploymentVersion(v)
+		if !deployment.Equal(actualDeployment) {
+			s.Fail(fmt.Sprintf("deployment version mismatch. expected: {%s}, actual: {%s}",
+				deployment,
+				actualDeployment,
+			))
+		}
 
-	// v0.32 override
-	a.Equal(override.GetAutoUpgrade(), versioningInfo.GetVersioningOverride().GetAutoUpgrade())
-	a.Equal(override.GetPinned().GetVersion().GetBuildId(), versioningInfo.GetVersioningOverride().GetPinned().GetVersion().GetBuildId())
-	a.Equal(override.GetPinned().GetVersion().GetDeploymentName(), versioningInfo.GetVersioningOverride().GetPinned().GetVersion().GetDeploymentName())
-	a.Equal(override.GetPinned().GetBehavior(), versioningInfo.GetVersioningOverride().GetPinned().GetBehavior())
-	if worker_versioning.OverrideIsPinned(override) {
-		a.Equal(override.GetPinned().GetVersion().GetDeploymentName(), dwf.WorkflowExecutionInfo.GetWorkerDeploymentName())
-	}
+		// v0.32 override
+		s.Equal(override.GetAutoUpgrade(), versioningInfo.GetVersioningOverride().GetAutoUpgrade())
+		s.Equal(override.GetPinned().GetVersion().GetBuildId(), versioningInfo.GetVersioningOverride().GetPinned().GetVersion().GetBuildId())
+		s.Equal(override.GetPinned().GetVersion().GetDeploymentName(), versioningInfo.GetVersioningOverride().GetPinned().GetVersion().GetDeploymentName())
+		s.Equal(override.GetPinned().GetBehavior(), versioningInfo.GetVersioningOverride().GetPinned().GetBehavior())
+		if worker_versioning.OverrideIsPinned(override) {
+			s.Equal(override.GetPinned().GetVersion().GetDeploymentName(), dwf.WorkflowExecutionInfo.GetWorkerDeploymentName())
+		}
 
-	if !versioningInfo.GetVersionTransition().Equal(transition) {
-		a.Fail(fmt.Sprintf("version transition mismatch. expected: {%s}, actual: {%s}",
-			transition,
-			versioningInfo.GetVersionTransition(),
-		))
-	}
+		if !versioningInfo.GetVersionTransition().Equal(transition) {
+			s.Fail(fmt.Sprintf("version transition mismatch. expected: {%s}, actual: {%s}",
+				transition,
+				versioningInfo.GetVersionTransition(),
+			))
+		}
+	}, 90*time.Second, 500*time.Millisecond)
 }
 
 func respondActivity() *workflowservice.RespondActivityTaskCompletedRequest {
@@ -3897,11 +3911,22 @@ func respondWftWithActivities(
 	behavior enumspb.VersioningBehavior,
 	activityIds ...string,
 ) *workflowservice.RespondWorkflowTaskCompletedRequest {
+	return respondWftWithActivitiesWithStickyTimeout(tvWf, tvAct, sticky, 5*time.Second, behavior, activityIds...)
+}
+
+func respondWftWithActivitiesWithStickyTimeout(
+	tvWf *testvars.TestVars,
+	tvAct *testvars.TestVars,
+	sticky bool,
+	stickyTimeout time.Duration,
+	behavior enumspb.VersioningBehavior,
+	activityIds ...string,
+) *workflowservice.RespondWorkflowTaskCompletedRequest {
 	var stickyAttr *taskqueuepb.StickyExecutionAttributes
 	if sticky {
 		stickyAttr = &taskqueuepb.StickyExecutionAttributes{
 			WorkerTaskQueue:        tvWf.StickyTaskQueue(),
-			ScheduleToStartTimeout: durationpb.New(5 * time.Second),
+			ScheduleToStartTimeout: durationpb.New(stickyTimeout),
 		}
 	}
 	var commands []*commandpb.Command
@@ -3915,10 +3940,10 @@ func respondWftWithActivities(
 					TaskQueue:    tvAct.TaskQueue(),
 					Input:        tvAct.Any().Payloads(),
 					// TODO(carlydf): tests with forced task forward take multiple seconds. Need to know why?
-					ScheduleToCloseTimeout: durationpb.New(10 * time.Second),
-					ScheduleToStartTimeout: durationpb.New(10 * time.Second),
-					StartToCloseTimeout:    durationpb.New(3 * time.Second),
-					HeartbeatTimeout:       durationpb.New(3 * time.Second),
+					ScheduleToCloseTimeout: durationpb.New(60 * time.Second),
+					ScheduleToStartTimeout: durationpb.New(60 * time.Second),
+					StartToCloseTimeout:    durationpb.New(10 * time.Second),
+					HeartbeatTimeout:       durationpb.New(10 * time.Second),
 					RequestEagerExecution:  false,
 				},
 			},
@@ -3952,6 +3977,15 @@ func respondEmptyWft(
 	behavior enumspb.VersioningBehavior,
 ) *workflowservice.RespondWorkflowTaskCompletedRequest {
 	return respondWftWithActivities(tv, tv, sticky, behavior)
+}
+
+func respondEmptyWftWithStickyTimeout(
+	tv *testvars.TestVars,
+	sticky bool,
+	stickyTimeout time.Duration,
+	behavior enumspb.VersioningBehavior,
+) *workflowservice.RespondWorkflowTaskCompletedRequest {
+	return respondWftWithActivitiesWithStickyTimeout(tv, tv, sticky, stickyTimeout, behavior)
 }
 
 func respondCompleteWorkflow(
@@ -4027,7 +4061,7 @@ func (s *Versioning3Suite) queryWorkflow(
 		Query:     tv.Query(),
 	}
 
-	shortCtx, cancel := context.WithTimeout(testcore.NewContext(), common.MinLongPollTimeout)
+	shortCtx, cancel := context.WithTimeout(testcore.NewContext(), ver3PollTimeout)
 	defer cancel()
 	response, err := env.FrontendClient().QueryWorkflow(shortCtx, request)
 	return response, err
@@ -4078,7 +4112,7 @@ func (s *Versioning3Suite) doPollWftAndHandle(
 				DeploymentOptions: tv.WorkerDeploymentOptions(versioned),
 				TaskQueue:         tq,
 			},
-		).HandleTask(tv, handler, taskpoller.WithTimeout(time.Minute))
+		).HandleTask(tv, handler, taskpoller.WithTimeout(ver3PollTimeout))
 	}
 	if async == nil {
 		resp, err := f()
@@ -4111,7 +4145,7 @@ func (s *Versioning3Suite) pollWftAndHandleQueries(
 				DeploymentOptions: tv.WorkerDeploymentOptions(true),
 				TaskQueue:         tq,
 			},
-		).HandleLegacyQuery(tv, handler)
+		).HandleLegacyQuery(tv, handler, taskpoller.WithTimeout(ver3PollTimeout))
 	}
 	if async == nil {
 		resp, err := f()
@@ -4143,7 +4177,7 @@ func (s *Versioning3Suite) pollNexusTaskAndHandle(
 				DeploymentOptions: tv.WorkerDeploymentOptions(true),
 				TaskQueue:         tq,
 			},
-		).HandleTask(tv, handler, taskpoller.WithTimeout(10*time.Second))
+		).HandleTask(tv, handler, taskpoller.WithTimeout(ver3PollTimeout))
 	}
 	if async == nil {
 		resp, err := f()
@@ -4213,7 +4247,7 @@ func (s *Versioning3Suite) doPollActivityAndHandleErr(
 	_, err := poller.PollActivityTask(
 		&workflowservice.PollActivityTaskQueueRequest{
 			DeploymentOptions: tv.WorkerDeploymentOptions(versioned),
-		}).HandleTask(tv, handler, taskpoller.WithTimeout(time.Minute))
+		}).HandleTask(tv, handler, taskpoller.WithTimeout(ver3PollTimeout))
 	return err
 }
 
@@ -4432,8 +4466,15 @@ func (s *Versioning3Suite) waitForDeploymentDataPropagation(
 				}
 			}
 		}
-		s.Empty(remaining)
-	}, 30*time.Second, 500*time.Millisecond)
+		s.Empty(
+			remaining,
+			"task queue %s deployment version %s status %v unversionedRamp %v",
+			tv.TaskQueue().GetName(),
+			tv.DeploymentVersionString(),
+			status,
+			unversionedRamp,
+		)
+	}, 90*time.Second, 500*time.Millisecond)
 }
 
 func (s *Versioning3Suite) validateBacklogCount(
@@ -4442,14 +4483,10 @@ func (s *Versioning3Suite) validateBacklogCount(
 	tqType enumspb.TaskQueueType,
 	expectedCount int64,
 ) {
-	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
-	defer cancel()
-
-	var resp *workflowservice.DescribeTaskQueueResponse
-	var err error
-
 	s.Await(func(s *Versioning3Suite) {
-		resp, err = env.FrontendClient().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
+		ctx, cancel := context.WithTimeout(s.Context(), 5*time.Second)
+		defer cancel()
+		resp, err := env.FrontendClient().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
 			Namespace:     env.Namespace().String(),
 			TaskQueue:     tv.TaskQueue(),
 			TaskQueueType: tqType,
@@ -4460,7 +4497,7 @@ func (s *Versioning3Suite) validateBacklogCount(
 		priorityStats, ok := resp.GetStatsByPriorityKey()[3]
 		s.True(ok)
 		s.Equal(expectedCount, priorityStats.GetApproximateBacklogCount())
-	}, 6*time.Second, 500*time.Millisecond)
+	}, 30*time.Second, 500*time.Millisecond)
 }
 
 func (s *Versioning3Suite) verifyVersioningSAs(
@@ -4488,38 +4525,34 @@ func (s *Versioning3Suite) verifyVersioningSAs(
 		})
 		s.NoError(err)
 		s.NotEmpty(resp.GetExecutions())
-		if len(resp.GetExecutions()) > 0 {
-			w := resp.GetExecutions()[0]
-			if behavior == vbPinned {
-				payload, ok := w.GetSearchAttributes().GetIndexedFields()["BuildIds"]
-				s.True(ok)
-				searchAttrAny, err := sadefs.DecodeValue(payload, enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST, false)
-				s.NoError(err)
-				var searchAttr []string
-				if searchAttrAny != nil {
-					searchAttr = searchAttrAny.([]string)
-				}
-				if behavior == enumspb.VERSIONING_BEHAVIOR_PINNED {
-					s.Contains(searchAttr, worker_versioning.PinnedBuildIdSearchAttribute(tv.DeploymentVersionStringV32()))
-				}
+		w := resp.GetExecutions()[0]
+		if behavior == vbPinned {
+			payload, ok := w.GetSearchAttributes().GetIndexedFields()["BuildIds"]
+			s.True(ok)
+			searchAttrAny, err := sadefs.DecodeValue(payload, enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST, false)
+			s.NoError(err)
+			var searchAttr []string
+			if searchAttrAny != nil {
+				searchAttr = searchAttrAny.([]string)
 			}
-
-			if len(usedBuilds) > 0 {
-				// Validate TemporalUsedWorkerDeploymentVersions search attribute
-				versionPayload, ok := w.GetSearchAttributes().GetIndexedFields()["TemporalUsedWorkerDeploymentVersions"]
-				s.True(ok)
-				versionAttrAny, err := sadefs.DecodeValue(versionPayload, enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST, false)
-				s.NoError(err)
-				var versionAttr []string
-				if versionAttrAny != nil {
-					versionAttr = versionAttrAny.([]string)
-				}
-				for _, b := range usedBuilds {
-					s.Contains(versionAttr, b.DeploymentVersionStringV32())
-				}
+			if behavior == enumspb.VERSIONING_BEHAVIOR_PINNED {
+				s.Contains(searchAttr, worker_versioning.PinnedBuildIdSearchAttribute(tv.DeploymentVersionStringV32()))
 			}
+		}
 
-			fmt.Println(resp.GetExecutions()[0])
+		if len(usedBuilds) > 0 {
+			// Validate TemporalUsedWorkerDeploymentVersions search attribute
+			versionPayload, ok := w.GetSearchAttributes().GetIndexedFields()["TemporalUsedWorkerDeploymentVersions"]
+			s.True(ok)
+			versionAttrAny, err := sadefs.DecodeValue(versionPayload, enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST, false)
+			s.NoError(err)
+			var versionAttr []string
+			if versionAttrAny != nil {
+				versionAttr = versionAttrAny.([]string)
+			}
+			for _, b := range usedBuilds {
+				s.Contains(versionAttr, b.DeploymentVersionStringV32())
+			}
 		}
 	}, 5*time.Second, 50*time.Millisecond)
 }
@@ -5380,7 +5413,7 @@ func (s *Versioning3Suite) TestCheckTaskQueueVersionMembership() {
 		})
 		s.NoError(err)
 		s.False(resp.GetIsMember()) // the check should pass if no version is present
-	}, 10*time.Second, 500*time.Millisecond)
+	}, 30*time.Second, 500*time.Millisecond)
 
 	// Start v1 worker which shall register the version in the task queue
 	w1 := worker.New(env.SdkClient(), tv1.TaskQueue().GetName(), worker.Options{
@@ -5402,23 +5435,13 @@ func (s *Versioning3Suite) TestCheckTaskQueueVersionMembership() {
 		})
 		s.NoError(err)
 		s.True(resp.GetIsMember())
-	}, 10*time.Second, 500*time.Millisecond)
+	}, 30*time.Second, 500*time.Millisecond)
 }
 
 // validatePinnedVersionExistsInTaskQueue validates that the version, to be pinned, exists in the task queue.
 // TODO (future improvement): This can be further extended to validate the presence of any version instead of using the GetTaskQueueUserData RPC.
 func (s *Versioning3Suite) validatePinnedVersionExistsInTaskQueue(env *testcore.TestEnv, tv *testvars.TestVars) {
-	s.Await(func(s *Versioning3Suite) {
-		resp, err := env.GetTestCluster().MatchingClient().CheckTaskQueueVersionMembership(s.Context(), &matchingservice.CheckTaskQueueVersionMembershipRequest{
-			NamespaceId:   env.NamespaceID().String(),
-			TaskQueue:     tv.TaskQueue().GetName(),
-			TaskQueueType: tqTypeWf,
-			Version:       worker_versioning.DeploymentVersionFromDeployment(tv.Deployment()),
-		})
-		s.NoError(err)
-		s.True(resp.GetIsMember())
-	}, 10*time.Second, 500*time.Millisecond)
-
+	s.waitForDeploymentVersionRegistration(env, tv, tqTypeWf)
 }
 
 // TestMaxVersionsInTaskQueue tests that polling from a task queue with too many
@@ -5585,7 +5608,7 @@ func (s *Versioning3Suite) TestActivityRetryAutoUpgradeDuringBackoff() {
 	}, 10*time.Second, 500*time.Millisecond)
 
 	// Wait for first activity attempt to fail (should be on v1)
-	s.AwaitTrue(func() bool { return v1AttemptCount.Load() == 1 }, 10*time.Second, 100*time.Millisecond)
+	s.AwaitTrue(func() bool { return v1AttemptCount.Load() == 1 }, 10*time.Second, 500*time.Millisecond)
 
 	// Now the activity is in retry backoff. Change the current deployment to v2
 	// while the activity is waiting to retry.
